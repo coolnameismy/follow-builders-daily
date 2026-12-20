@@ -1,0 +1,81 @@
+name: Collect Daily Agent Repos
+
+on:
+  schedule:
+    # Run daily at 09:00 UTC+8 (01:00 UTC)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Target date in UTC+8 (YYYY-MM-DD, optional; defaults to today)'
+        required: false
+        default: ''
+      count:
+        description: 'Number of repositories to curate (default 6)'
+        required: false
+        default: '6'
+      force:
+        description: 'Overwrite existing file for the target date if present'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect-agent-repos
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Collect daily Agent repositories
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+        run: |
+          ARGS=()
+          if [ -n "${{ inputs.date }}" ]; then
+            ARGS+=(--date "${{ inputs.date }}")
+          fi
+          if [ -n "${{ inputs.count }}" ]; then
+            ARGS+=(--count "${{ inputs.count }}")
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          node scripts/collect-agent-repos.mjs "${ARGS[@]}"
+
+      - name: Commit and push new repo digest
+        run: |
+          if [ -z "$(git status --porcelain repos/)" ]; then
+            echo "No new repo digest changes to commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          TARGET_DATE="${{ inputs.date }}"
+          if [ -z "$TARGET_DATE" ]; then
+            TARGET_DATE="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+          fi
+
+          git add repos/
+          git commit -m "Add Agent repos daily for ${TARGET_DATE}"
+          git pull --rebase origin main
+          git push origin main
