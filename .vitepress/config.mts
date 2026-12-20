@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type DefaultTheme } from 'vitepress'
 import { groupDigestsByMonth, loadAllDigests } from './lib/digests'
+import { groupRepoDailiesByMonth, loadAllRepoDailies } from './lib/repos'
 import { cjkMiniSearchOptions, cjkSearchQueryOptions } from './lib/searchTokenizer'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -24,11 +25,14 @@ const base = normalizeBase(
 )
 
 const digests = loadAllDigests(rootDir)
-const monthGroups = groupDigestsByMonth(digests)
+const digestMonthGroups = groupDigestsByMonth(digests)
 const digestIndexByRelPath = new Map(digests.map((d, idx) => [d.relativePath, idx]))
-const latestDigest = digests[0]
 
-const digestSidebar: DefaultTheme.SidebarItem[] = monthGroups.map((group, groupIdx) => ({
+const repoDailies = loadAllRepoDailies(rootDir)
+const repoMonthGroups = groupRepoDailiesByMonth(repoDailies)
+const repoIndexByRelPath = new Map(repoDailies.map((r, idx) => [r.relativePath, idx]))
+
+const digestSidebar: DefaultTheme.SidebarItem[] = digestMonthGroups.map((group, groupIdx) => ({
   text: `${group.monthLabel} (${group.digests.length})`,
   collapsed: groupIdx >= 2,
   items: group.digests.map((digest) => ({
@@ -37,11 +41,20 @@ const digestSidebar: DefaultTheme.SidebarItem[] = monthGroups.map((group, groupI
   }))
 }))
 
+const repoSidebar: DefaultTheme.SidebarItem[] = repoMonthGroups.map((group, groupIdx) => ({
+  text: `${group.monthLabel} (${group.entries.length})`,
+  collapsed: groupIdx >= 2,
+  items: group.entries.map((entry) => ({
+    text: `${entry.shortDate} · ${truncateText(entry.headline, 18)}`,
+    link: entry.routePath
+  }))
+}))
+
 export default defineConfig({
   lang: 'zh-CN',
   title: 'Follow Builders 日报',
   titleTemplate: ':title · Follow Builders 日报',
-  description: '每日精选 AI 工具、工程实践、产品更新与播客摘要（UTC+8）',
+  description: '每日精选 AI 资讯日报（Info）与 Agent 开源项目推荐（Repo），以 UTC+8 记日期',
   base,
   srcExclude: ['README.md'],
   appearance: true,
@@ -58,27 +71,50 @@ export default defineConfig({
   },
 
   transformPageData(pageData) {
-    const idx = digestIndexByRelPath.get(pageData.relativePath)
-    if (idx === undefined) return
+    const digestIdx = digestIndexByRelPath.get(pageData.relativePath)
+    if (digestIdx !== undefined) {
+      const current = digests[digestIdx]
+      const older = digests[digestIdx + 1]
+      const newer = digests[digestIdx - 1]
 
-    const current = digests[idx]
-    const older = digests[idx + 1]
-    const newer = digests[idx - 1]
+      pageData.title = `${current.date} · ${truncateText(current.headline, 26)}`
+      pageData.description = current.summary || current.headline
+      pageData.frontmatter.prev = older
+        ? {
+            text: `${older.date} · ${truncateText(older.headline, 22)}`,
+            link: older.routePath
+          }
+        : false
+      pageData.frontmatter.next = newer
+        ? {
+            text: `${newer.date} · ${truncateText(newer.headline, 22)}`,
+            link: newer.routePath
+          }
+        : false
+      return
+    }
 
-    pageData.title = `${current.date} · ${truncateText(current.headline, 26)}`
-    pageData.description = current.summary || current.headline
-    pageData.frontmatter.prev = older
-      ? {
-          text: `${older.date} · ${truncateText(older.headline, 22)}`,
-          link: older.routePath
-        }
-      : false
-    pageData.frontmatter.next = newer
-      ? {
-          text: `${newer.date} · ${truncateText(newer.headline, 22)}`,
-          link: newer.routePath
-        }
-      : false
+    const repoIdx = repoIndexByRelPath.get(pageData.relativePath)
+    if (repoIdx !== undefined) {
+      const current = repoDailies[repoIdx]
+      const older = repoDailies[repoIdx + 1]
+      const newer = repoDailies[repoIdx - 1]
+
+      pageData.title = `Repo ${current.date} · ${truncateText(current.headline, 24)}`
+      pageData.description = current.summary || current.headline
+      pageData.frontmatter.prev = older
+        ? {
+            text: `${older.date} · ${truncateText(older.headline, 22)}`,
+            link: older.routePath
+          }
+        : false
+      pageData.frontmatter.next = newer
+        ? {
+            text: `${newer.date} · ${truncateText(newer.headline, 22)}`,
+            link: newer.routePath
+          }
+        : false
+    }
   },
 
   themeConfig: {
@@ -86,12 +122,20 @@ export default defineConfig({
     logo: '/favicon.svg',
     nav: [
       { text: '首页', link: '/' },
-      ...(latestDigest ? [{ text: '最新一期', link: latestDigest.routePath }] : []),
-      { text: '时间线', link: '/archive' },
-      { text: '专题分类', link: '/topics' }
+      {
+        text: 'Info',
+        link: '/info',
+        activeMatch: '^/(info|archive|topics|digests/)'
+      },
+      {
+        text: 'Repo',
+        link: '/repos/',
+        activeMatch: '^/repos'
+      }
     ],
     sidebar: {
-      '/digests/': digestSidebar
+      '/digests/': digestSidebar,
+      '/repos/': repoSidebar
     },
     outline: {
       level: [2, 3],
@@ -104,14 +148,14 @@ export default defineConfig({
     darkModeSwitchLabel: '外观',
     lightModeSwitchTitle: '切换到浅色模式',
     darkModeSwitchTitle: '切换到深色模式',
-    sidebarMenuLabel: '历史日报',
+    sidebarMenuLabel: '历史归档',
     returnToTopLabel: '回到顶部',
     externalLinkIcon: true,
     socialLinks: [
       { icon: 'github', link: 'https://github.com/coolnameismy/follow-builders-daily' }
     ],
     footer: {
-      message: '内容整理自 Follow Builders 公开信息源，以 UTC+8 记日期',
+      message: 'Info 整理自 Follow Builders 公开信息源 · Repo 精选自 GitHub Agent 开源生态（UTC+8）',
       copyright: 'Follow Builders 日报'
     },
     search: {
@@ -124,14 +168,14 @@ export default defineConfig({
         },
         translations: {
           button: {
-            buttonText: '搜索日报',
-            buttonAriaLabel: '搜索日报'
+            buttonText: '搜索 Info / Repo',
+            buttonAriaLabel: '搜索全站 Info 资讯日报与 Repo 开源项目'
           },
           modal: {
             displayDetails: '显示摘要详情',
             resetButtonTitle: '清除搜索词',
             backButtonTitle: '关闭搜索',
-            noResultsText: '未找到相关日报内容',
+            noResultsText: '未找到相关资讯或开源项目',
             footer: {
               selectText: '打开',
               selectKeyAriaLabel: '回车打开',
