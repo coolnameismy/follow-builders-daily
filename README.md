@@ -64,3 +64,12 @@
 - [2026-11-03](digests/2026/11/2026-11-03.md)：评测沙箱别只看冷启动
 - [2026-11-02](digests/2026/11/2026-11-02.md)：Karpathy 把 Hacker News 推荐做成了 HackerTube
 - [2026-11-01](digests/2026/11/2026-11-01.md)：Arca 如何让 Agent 跟进跨天任务
+
+## Agent 开源项目每日推荐（Repo）
+
+与资讯日报（Info）并列的 Agent 开源项目每日精选模块。路径：`repos/YYYY/MM/YYYY-MM-DD.md`（UTC+8）。
+
+- 自动采集：`.github/workflows/collect-agent-repos.yml` 每日定时（UTC+8 09:00）并支持手动 `workflow_dispatch` 触发，调用 `scripts/collect-agent-repos.mjs` 从 GitHub Search API 筛选近期活跃的 Agent 生态开源项目并自动历史去重。
+- 仅需 GitHub Actions 默认 `GITHUB_TOKEN` 即可运行（无需额外配置 Secrets）；若配置 `OPENAI_API_KEY`，可自动启用中文摘要增强并在异常时平滑降级。
+- 每日推荐归档示例：[2026-12-20](repos/2026/12/2026-12-20.md)
+

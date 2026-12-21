@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { withBase } from 'vitepress'
 import { data as digestsData } from '../data/digests.data'
+import ModuleSubnav from './ModuleSubnav.vue'
 
 const selectedCategory = ref<string>('all')
 const selectedTag = ref<string>('all')
@@ -56,6 +57,7 @@ function resetAll() {
 
 <template>
   <div class="fb-page">
+    <ModuleSubnav module="info" active="categories" />
     <header class="fb-subpage-header">
       <div class="fb-hero-eyebrow">
         <span class="fb-eyebrow-dot" />

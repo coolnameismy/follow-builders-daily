@@ -17,6 +17,8 @@ const currentDigest = computed(() => {
     <nav class="fb-breadcrumb" aria-label="页面路径">
       <a :href="withBase('/')">首页</a>
       <span class="fb-breadcrumb-sep">/</span>
+      <a :href="withBase('/info.html')">Info</a>
+      <span class="fb-breadcrumb-sep">/</span>
       <a :href="withBase(`/archive.html#month-${currentDigest.monthKey}`)">
         {{ currentDigest.monthLabel }}
       </a>

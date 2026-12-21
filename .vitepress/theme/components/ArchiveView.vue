@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { withBase } from 'vitepress'
 import { data as digestsData } from '../data/digests.data'
+import ModuleSubnav from './ModuleSubnav.vue'
 
 const kindFilter = ref<'all' | 'daily' | 'backfill'>('all')
 
@@ -23,6 +24,7 @@ const totalShown = computed(() =>
 
 <template>
   <div class="fb-page fb-page-narrow">
+    <ModuleSubnav module="info" active="archive" />
     <header class="fb-subpage-header">
       <div class="fb-hero-eyebrow">
         <span class="fb-eyebrow-dot" />
