@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '..')
@@ -35,9 +39,24 @@ function shiftDate(dateStr, deltaDays) {
   return dt.toISOString().slice(0, 10)
 }
 
+function enumerateDates(fromDate, toDate) {
+  if (fromDate > toDate) {
+    throw new Error(`--from (${fromDate}) must not be after --to (${toDate}).`)
+  }
+  const dates = []
+  let cur = fromDate
+  while (cur <= toDate) {
+    dates.push(cur)
+    cur = shiftDate(cur, 1)
+  }
+  return dates
+}
+
 function parseArgs(argv) {
   const opts = {
     date: getUtc8DateString(),
+    from: '',
+    to: '',
     count: 6,
     force: false,
     dryRun: false
@@ -48,6 +67,14 @@ function parseArgs(argv) {
       opts.date = argv[++i]
     } else if (arg.startsWith('--date=')) {
       opts.date = arg.slice('--date='.length)
+    } else if (arg === '--from' && argv[i + 1]) {
+      opts.from = argv[++i]
+    } else if (arg.startsWith('--from=')) {
+      opts.from = arg.slice('--from='.length)
+    } else if (arg === '--to' && argv[i + 1]) {
+      opts.to = argv[++i]
+    } else if (arg.startsWith('--to=')) {
+      opts.to = arg.slice('--to='.length)
     } else if (arg === '--count' && argv[i + 1]) {
       opts.count = Number(argv[++i])
     } else if (arg.startsWith('--count=')) {
@@ -58,8 +85,19 @@ function parseArgs(argv) {
       opts.dryRun = true
     }
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(opts.date)) {
+
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/
+  if (!dateRe.test(opts.date)) {
     throw new Error(`Invalid --date format: "${opts.date}". Expected YYYY-MM-DD.`)
+  }
+  if (opts.from && !dateRe.test(opts.from)) {
+    throw new Error(`Invalid --from format: "${opts.from}". Expected YYYY-MM-DD.`)
+  }
+  if (opts.to && !dateRe.test(opts.to)) {
+    throw new Error(`Invalid --to format: "${opts.to}". Expected YYYY-MM-DD.`)
+  }
+  if ((opts.from && !opts.to) || (!opts.from && opts.to)) {
+    throw new Error('Both --from and --to must be provided together for date-range backfill.')
   }
   if (!Number.isInteger(opts.count) || opts.count < 1 || opts.count > 15) {
     throw new Error(`Invalid --count value: "${opts.count}". Expected integer 1..15.`)
@@ -81,19 +119,19 @@ function walkDailyRepoFiles(dir) {
   return files
 }
 
-function collectHistoricalRepos(excludePath) {
+function collectHistoricalRepos(excludePaths = new Set()) {
   const seen = new Set()
   const files = walkDailyRepoFiles(reposRootDir)
   const githubRepoRe = /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/gi
 
   for (const file of files) {
-    if (excludePath && path.resolve(file) === path.resolve(excludePath)) {
+    if (excludePaths.has(path.resolve(file))) {
       continue
     }
     const content = fs.readFileSync(file, 'utf-8')
     let match
     while ((match = githubRepoRe.exec(content)) !== null) {
-      const normalized = match[1].replace(/[).,:;]+$/, '').toLowerCase()
+      const normalized = match[1].replace(/[).,:;\]]+$/, '').toLowerCase()
       seen.add(normalized)
     }
   }
@@ -104,12 +142,66 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function fetchGitHubSearch(query, { sort = 'stars', perPage = 30, token = '' } = {}) {
+let ghCliAvailableCache = null
+
+async function isGhCliAvailable() {
+  if (ghCliAvailableCache !== null) return ghCliAvailableCache
+  try {
+    await execFileAsync('gh', ['auth', 'status'], { timeout: 5000 })
+    ghCliAvailableCache = true
+  } catch {
+    ghCliAvailableCache = false
+  }
+  return ghCliAvailableCache
+}
+
+async function fetchGitHubSearchViaGh(query, { sort = 'stars', perPage = 30, page = 1 } = {}) {
+  const params = new URLSearchParams({
+    q: query,
+    sort,
+    order: 'desc',
+    per_page: String(perPage),
+    page: String(page)
+  })
+  const endpoint = `search/repositories?${params.toString()}`
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const { stdout } = await execFileAsync(
+        'gh',
+        ['api', '-X', 'GET', endpoint],
+        { maxBuffer: 20 * 1024 * 1024, timeout: 30000 }
+      )
+      const json = JSON.parse(stdout)
+      return Array.isArray(json.items) ? json.items : []
+    } catch (err) {
+      const msg = String(err.stderr || err.message || '')
+      const isRateLimit = /403|429|rate limit/i.test(msg)
+      if (isRateLimit && attempt < 3) {
+        const waitMs = attempt * 6000
+        console.warn(`[warn] gh api rate-limited, retrying in ${waitMs}ms...`)
+        await sleep(waitMs)
+        continue
+      }
+      throw new Error(`gh api search error for query "${query}": ${msg.slice(0, 300)}`)
+    }
+  }
+  return []
+}
+
+async function fetchGitHubSearch(
+  query,
+  { sort = 'stars', perPage = 30, page = 1, token = '' } = {}
+) {
+  if (!token && (await isGhCliAvailable())) {
+    return fetchGitHubSearchViaGh(query, { sort, perPage, page })
+  }
+
   const url = new URL('https://api.github.com/search/repositories')
   url.searchParams.set('q', query)
   url.searchParams.set('sort', sort)
   url.searchParams.set('order', 'desc')
   url.searchParams.set('per_page', String(perPage))
+  url.searchParams.set('page', String(page))
 
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -132,14 +224,16 @@ async function fetchGitHubSearch(query, { sort = 'stars', perPage = 30, token = 
     if (isRateLimit && attempt < 3) {
       const resetEpoch = Number(res.headers.get('x-ratelimit-reset') || 0)
       const waitMs = resetEpoch
-        ? Math.min(Math.max((resetEpoch * 1000 - Date.now()) + 1000, 2000), 15000)
-        : attempt * 3000
+        ? Math.min(Math.max(resetEpoch * 1000 - Date.now() + 1000, 2000), 20000)
+        : attempt * 4000
       console.warn(`[warn] GitHub API rate-limited (${res.status}), retrying in ${waitMs}ms...`)
       await sleep(waitMs)
       continue
     }
 
-    throw new Error(`GitHub Search API error (${res.status}) for query "${query}": ${bodyText.slice(0, 300)}`)
+    throw new Error(
+      `GitHub Search API error (${res.status}) for query "${query}": ${bodyText.slice(0, 300)}`
+    )
   }
   return []
 }
@@ -147,7 +241,6 @@ async function fetchGitHubSearch(query, { sort = 'stars', perPage = 30, token = 
 function cleanText(raw) {
   if (!raw) return ''
   return raw
-    // Strip leading/trailing decorative symbols & excessive whitespace while preserving readable text
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
     .replace(/\r?\n+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -155,7 +248,7 @@ function cleanText(raw) {
 }
 
 const EXCLUDED_NAME_RE =
-  /(^|[-_])(awesome|curated|papers?|tutorials?|courses?|roadmap|interview|prompts?|cheatsheet|handbook|guide|learn|examples?|from-scratch)([-_]|$)/i
+  /(^|[-_])(awesome|curated|papers?|tutorials?|courses?|roadmap|interview|prompts?|cheatsheet|handbook|guide|learn|examples?|from-scratch|books?|checklists?|illustrations?|collections?|resources?)([-_]|$)/i
 const EXCLUDED_DESC_RE =
   /^(a\s+)?(curated\s+)?list\s+of\b|\bawesome\s+list\b|\bcollection\s+of\s+(awesome|papers|links|resources|prompts|tools)\b|\blearning\s+resources\b|\binterview\s+questions\b|^learn\s+(ai|llm|agent|machine\s+learning)\b/i
 const STRONG_AGENT_SIGNAL_RE =
@@ -307,7 +400,6 @@ function classifyRepo(repo) {
         score += 3
       }
     }
-    // Slight preference for specific categories over generic "Agent 框架" on ties
     if (rule.category !== 'Agent 框架' && score > 0) {
       score += 0.5
     }
@@ -320,37 +412,67 @@ function classifyRepo(repo) {
   return bestCategory
 }
 
+function formatUtc8Date(isoStr, fallbackDate) {
+  if (!isoStr) return fallbackDate
+  const ts = Date.parse(isoStr)
+  if (Number.isNaN(ts)) return fallbackDate
+  const d = new Date(ts + 8 * 60 * 60 * 1000)
+  return d.toISOString().slice(0, 10)
+}
+
 function scoreRepo(repo, targetDateStr) {
   const targetMs = Date.parse(`${targetDateStr}T12:00:00Z`)
-  const stars = Number(repo.stargazers_count || 0)
-  const pushedMs = Date.parse(repo.pushed_at || repo.updated_at || targetDateStr)
-  const createdMs = Date.parse(repo.created_at || '2020-01-01T00:00:00Z')
+  const stars = Number(repo.stargazers_count ?? repo.stars ?? 0)
+  const pushedIso = repo.pushed_at || repo.pushedAt || repo.updated_at || targetDateStr
+  const createdIso = repo.created_at || repo.createdAt || '2020-01-01T00:00:00Z'
+  const pushedMs = Date.parse(pushedIso)
+  const createdMs = Date.parse(createdIso)
 
-  const daysSincePush = Math.max(0, (targetMs - pushedMs) / (1000 * 60 * 60 * 24))
+  const absPushDiffDays = Math.abs((targetMs - pushedMs) / (1000 * 60 * 60 * 24))
   const ageDays = Math.max(1, (targetMs - createdMs) / (1000 * 60 * 60 * 24))
 
-  // Smooth log score for stars so mature giants don't crowd out rising projects
   let score = Math.log10(Math.max(stars, 10)) * 18
 
-  // Freshness boost
-  if (daysSincePush <= 3) score += 14
-  else if (daysSincePush <= 7) score += 10
-  else if (daysSincePush <= 14) score += 6
-  else if (daysSincePush <= 30) score += 3
+  if (absPushDiffDays <= 3) score += 14
+  else if (absPushDiffDays <= 7) score += 10
+  else if (absPushDiffDays <= 14) score += 6
+  else if (absPushDiffDays <= 30) score += 3
 
-  // Rising/recent project velocity boost (stars per day)
   const velocity = stars / ageDays
   score += Math.min(20, Math.log10(1 + velocity * 10) * 10)
   if (ageDays <= 180 && stars >= 150) score += 12
   else if (ageDays <= 365 && stars >= 300) score += 7
 
-  // Metadata quality
-  if (repo.license?.spdx_id && repo.license.spdx_id !== 'NOASSERTION') score += 3
+  const spdx = typeof repo.license === 'string' ? repo.license : repo.license?.spdx_id
+  if (spdx && spdx !== 'NOASSERTION') score += 3
   if (Array.isArray(repo.topics) && repo.topics.length >= 2) score += 4
   if (repo.language) score += 2
   if (repo.homepage) score += 1
 
   return score
+}
+
+function normalizeCandidate(repo, refDate) {
+  const key = repo.full_name.toLowerCase()
+  return {
+    fullName: repo.full_name,
+    fullNameLower: key,
+    ownerLower: (repo.owner?.login || repo.full_name.split('/')[0]).toLowerCase(),
+    name: repo.name,
+    htmlUrl: repo.html_url,
+    cleanDescription: cleanText(repo.description),
+    stars: Number(repo.stargazers_count || 0),
+    language: repo.language || '',
+    license: repo.license?.spdx_id || '',
+    homepage: repo.homepage || '',
+    topics: Array.isArray(repo.topics) ? repo.topics : [],
+    pushedAt: repo.pushed_at || repo.updated_at || '',
+    createdAt: repo.created_at || '',
+    createdDateUtc8: formatUtc8Date(repo.created_at, '2020-01-01'),
+    pushedDateUtc8: formatUtc8Date(repo.pushed_at || repo.updated_at, refDate),
+    category: classifyRepo(repo),
+    score: scoreRepo(repo, refDate)
+  }
 }
 
 function selectDiverseRepos(candidates, count) {
@@ -359,7 +481,6 @@ function selectDiverseRepos(candidates, count) {
   const usedOwners = new Set()
   const usedFullNames = new Set()
 
-  // Pass 1: pick top candidate from each category for balanced coverage
   for (const cat of REPO_CATEGORIES) {
     if (selected.length >= count) break
     const pick = sorted.find(
@@ -375,7 +496,6 @@ function selectDiverseRepos(candidates, count) {
     }
   }
 
-  // Pass 2: fill remaining slots by highest overall score (max 1 per owner)
   for (const item of sorted) {
     if (selected.length >= count) break
     if (usedFullNames.has(item.fullNameLower) || usedOwners.has(item.ownerLower)) continue
@@ -384,7 +504,6 @@ function selectDiverseRepos(candidates, count) {
     usedOwners.add(item.ownerLower)
   }
 
-  // Pass 3: relax owner constraint only if candidate pool is very small
   for (const item of sorted) {
     if (selected.length >= count) break
     if (usedFullNames.has(item.fullNameLower)) continue
@@ -392,12 +511,85 @@ function selectDiverseRepos(candidates, count) {
     usedFullNames.add(item.fullNameLower)
   }
 
-  // Order final selection cleanly by category order, then score desc
   return selected.sort((a, b) => {
     const catDiff = REPO_CATEGORIES.indexOf(a.category) - REPO_CATEGORIES.indexOf(b.category)
     if (catDiff !== 0) return catDiff
     return b.score - a.score
   })
+}
+
+function allocateAcrossDates(candidates, targetDates, countPerDay) {
+  // Newest date first gets top picks; remaining dates receive round-robin category-balanced allocation
+  // so every day has strong, diverse repositories created on or before that day.
+  const orderedDates = [...targetDates].sort((a, b) => b.localeCompare(a))
+  const usedGlobal = new Set()
+  const plan = new Map(orderedDates.map((d) => [d, []]))
+  const ownersPerDate = new Map(orderedDates.map((d) => [d, new Set()]))
+
+  const pickBestForDate = (dateStr, categoryFilter, allowOwnerReuse = false) => {
+    const dayOwners = ownersPerDate.get(dateStr)
+    let best = null
+    let bestScore = -Infinity
+
+    for (const item of candidates) {
+      if (usedGlobal.has(item.fullNameLower)) continue
+      if (item.createdDateUtc8 > dateStr) continue
+      if (categoryFilter && item.category !== categoryFilter) continue
+      if (!allowOwnerReuse && dayOwners.has(item.ownerLower)) continue
+
+      const dayScore = scoreRepo(item, dateStr)
+      if (dayScore > bestScore) {
+        bestScore = dayScore
+        best = item
+      }
+    }
+
+    if (best) {
+      usedGlobal.add(best.fullNameLower)
+      dayOwners.add(best.ownerLower)
+      plan.get(dateStr).push({ ...best, score: bestScore })
+      return true
+    }
+    return false
+  }
+
+  // Round-robin by category across dates so every date covers all 5 categories evenly
+  for (let round = 0; round < REPO_CATEGORIES.length; round++) {
+    const cat = REPO_CATEGORIES[round]
+    // Alternate direction each round (snake draft) for balanced quality across the whole date range
+    const passDates = round % 2 === 0 ? orderedDates : [...orderedDates].reverse()
+    for (const dateStr of passDates) {
+      if (plan.get(dateStr).length >= countPerDay) continue
+      pickBestForDate(dateStr, cat, false)
+    }
+  }
+
+  // Fill remaining slots per date from any category
+  let slotRound = 0
+  while (orderedDates.some((d) => plan.get(d).length < countPerDay)) {
+    const passDates = slotRound % 2 === 0 ? [...orderedDates].reverse() : orderedDates
+    let progress = false
+    for (const dateStr of passDates) {
+      if (plan.get(dateStr).length >= countPerDay) continue
+      const picked =
+        pickBestForDate(dateStr, null, false) || pickBestForDate(dateStr, null, true)
+      if (picked) progress = true
+    }
+    if (!progress) break
+    slotRound++
+  }
+
+  // Sort each day's items cleanly by category order then score desc
+  for (const [dateStr, list] of plan.entries()) {
+    list.sort((a, b) => {
+      const catDiff = REPO_CATEGORIES.indexOf(a.category) - REPO_CATEGORIES.indexOf(b.category)
+      if (catDiff !== 0) return catDiff
+      return b.score - a.score
+    })
+    plan.set(dateStr, list)
+  }
+
+  return plan
 }
 
 function hasChinese(str) {
@@ -487,13 +679,6 @@ function formatNumber(n) {
   return Number(n || 0).toLocaleString('en-US')
 }
 
-function formatUpdatedDate(isoStr, fallbackDate) {
-  if (!isoStr) return fallbackDate
-  const d = new Date(Date.parse(isoStr) + 8 * 60 * 60 * 1000)
-  if (Number.isNaN(d.getTime())) return fallbackDate
-  return d.toISOString().slice(0, 10)
-}
-
 function renderMarkdown({ date, items, introMap, usedLlm }) {
   const categoriesCovered = Array.from(new Set(items.map((i) => i.category)))
   const lines = [
@@ -509,7 +694,7 @@ function renderMarkdown({ date, items, introMap, usedLlm }) {
     const license =
       item.license && item.license !== 'NOASSERTION' ? item.license : '未标注'
     const language = item.language || '多语言'
-    const updatedDate = formatUpdatedDate(item.pushedAt, date)
+    const updatedDate = formatUtc8Date(item.pushedAt, date)
     const displayTopics = item.topics.slice(0, 5)
     const intro = introMap.get(item.fullName) || buildFallbackIntro(item)
 
@@ -530,8 +715,214 @@ function renderMarkdown({ date, items, introMap, usedLlm }) {
   return `${lines.join('\n').trimEnd()}\n`
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2))
+async function fetchCandidatePool({ refDate, historicalRepos, token, isBatch }) {
+  const pushed30d = shiftDate(refDate, -30)
+  const pushed90d = shiftDate(refDate, -90)
+
+  const queries = isBatch
+    ? [
+        {
+          label: 'Agent 框架与核心生态 (stars)',
+          q: `topic:ai-agent pushed:>=${pushed90d} stars:>=100 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: 'Agent 框架与核心生态 (updated)',
+          q: `topic:ai-agents pushed:>=${pushed30d} stars:>=80 archived:false fork:false`,
+          sort: 'updated',
+          perPage: 100
+        },
+        {
+          label: '多智能体与 Agent Framework',
+          q: `"agent framework" OR "multi-agent" in:name,description,topics pushed:>=${pushed90d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: '编码与开发代理 (Coding Agent)',
+          q: `"coding agent" OR "code agent" OR "swe-agent" in:name,description,topics pushed:>=${pushed90d} stars:>=60 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: '编码代理生态 (Claude Code / Codex / CLI)',
+          q: `topic:claude-code pushed:>=${pushed90d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: '工作流与编排 (Workflow & Orchestration)',
+          q: `"agent workflow" OR "agentic workflow" OR "agent orchestration" in:name,description,topics pushed:>=${pushed90d} stars:>=50 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: 'MCP 协议生态 (topic:mcp)',
+          q: `topic:mcp pushed:>=${pushed90d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: 'MCP Server 与协议工具',
+          q: `"model-context-protocol" OR "mcp server" in:name,description,topics pushed:>=${pushed90d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: '浏览器与桌面代理 (Browser/Computer Use)',
+          q: `"browser use" OR "computer use" OR "gui agent" in:name,description,topics pushed:>=${pushed90d} stars:>=60 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: 'Agent 记忆与上下文工程',
+          q: `"agent memory" OR "long-term memory" OR "context engineering" in:name,description,topics pushed:>=${pushed90d} stars:>=40 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        },
+        {
+          label: 'Agent 评测、沙箱与可观测性',
+          q: `"agent eval" OR "agent benchmark" OR "agent sandbox" OR "agent observability" in:name,description,topics pushed:>=${pushed90d} stars:>=40 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 100
+        }
+      ]
+    : [
+        {
+          label: 'Agent 框架与生态',
+          q: `topic:ai-agent pushed:>=${pushed30d} stars:>=120 archived:false fork:false`,
+          sort: 'updated',
+          perPage: 30
+        },
+        {
+          label: 'MCP 与协议生态',
+          q: `topic:mcp pushed:>=${pushed30d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 30
+        },
+        {
+          label: '编码与开发代理',
+          q: `"coding agent" OR "code agent" in:name,description,topics pushed:>=${pushed30d} stars:>=80 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 30
+        },
+        {
+          label: '工作流与多 Agent 编排',
+          q: `"agent workflow" OR "multi-agent" in:name,description,topics pushed:>=${pushed30d} stars:>=100 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 30
+        },
+        {
+          label: '记忆、沙箱、评测与浏览器代理',
+          q: `"agent memory" OR "browser use" OR "agent sandbox" OR "agent eval" in:name,description,topics pushed:>=${pushed30d} stars:>=60 archived:false fork:false`,
+          sort: 'stars',
+          perPage: 30
+        }
+      ]
+
+  const candidateMap = new Map()
+  const pauseMs = isBatch ? 700 : 400
+
+  for (const entry of queries) {
+    console.log(`[fetch] Searching: ${entry.label}`)
+    const items = await fetchGitHubSearch(entry.q, {
+      sort: entry.sort,
+      perPage: entry.perPage,
+      token
+    })
+    for (const repo of items) {
+      const key = repo.full_name?.toLowerCase()
+      if (!key || candidateMap.has(key) || historicalRepos.has(key)) continue
+      if (!isEligibleAgentRepo(repo)) continue
+      candidateMap.set(key, normalizeCandidate(repo, refDate))
+    }
+    await sleep(pauseMs)
+  }
+
+  return candidateMap
+}
+
+async function runRangeBackfill(opts) {
+  const allDates = enumerateDates(opts.from, opts.to)
+  const targetDates = []
+  const excludePaths = new Set()
+
+  for (const dateStr of allDates) {
+    const [year, month] = dateStr.split('-')
+    const targetFile = path.join(reposRootDir, year, month, `${dateStr}.md`)
+    if (!opts.dryRun && !opts.force && fs.existsSync(targetFile)) {
+      console.log(`[skip] ${path.relative(rootDir, targetFile)} already exists, preserving unchanged.`)
+      continue
+    }
+    targetDates.push(dateStr)
+    if (opts.force) {
+      excludePaths.add(path.resolve(targetFile))
+    }
+  }
+
+  if (targetDates.length === 0) {
+    console.log('[done] All dates in range already exist.')
+    return
+  }
+
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ''
+  const historicalRepos = collectHistoricalRepos(excludePaths)
+  console.log(
+    `[info] Backfill range: ${opts.from}..${opts.to} (${targetDates.length} dates to generate), historical repos excluded: ${historicalRepos.size}`
+  )
+
+  const candidateMap = await fetchCandidatePool({
+    refDate: opts.to,
+    historicalRepos,
+    token,
+    isBatch: true
+  })
+
+  const candidates = Array.from(candidateMap.values())
+  const byCat = new Map()
+  for (const c of candidates) {
+    byCat.set(c.category, (byCat.get(c.category) || 0) + 1)
+  }
+  console.log(
+    `[info] Eligible deduplicated candidate pool: ${candidates.length} (${Array.from(byCat.entries())
+      .map(([k, v]) => `${k}:${v}`)
+      .join(', ')})`
+  )
+
+  const needed = targetDates.length * opts.count
+  if (candidates.length < needed) {
+    throw new Error(
+      `Insufficient candidates (${candidates.length}) for ${targetDates.length} dates x ${opts.count} items = ${needed}.`
+    )
+  }
+
+  const plan = allocateAcrossDates(candidates, targetDates, opts.count)
+  const usedLlm = Boolean(process.env.OPENAI_API_KEY?.trim())
+
+  for (const dateStr of targetDates) {
+    const items = plan.get(dateStr) || []
+    if (items.length < opts.count) {
+      throw new Error(`Date ${dateStr} only received ${items.length}/${opts.count} items.`)
+    }
+    const introMap = await generateIntrosWithOptionalLLM(items)
+    const markdown = renderMarkdown({ date: dateStr, items, introMap, usedLlm })
+
+    const [year, month] = dateStr.split('-')
+    const targetDir = path.join(reposRootDir, year, month)
+    const targetFile = path.join(targetDir, `${dateStr}.md`)
+
+    if (opts.dryRun) {
+      console.log(`[dry-run] ${path.relative(rootDir, targetFile)}: ${items.map((i) => `${i.category}:${i.fullName}`).join(' | ')}`)
+    } else {
+      fs.mkdirSync(targetDir, { recursive: true })
+      fs.writeFileSync(targetFile, markdown, 'utf-8')
+      console.log(`[done] Wrote ${items.length} Agent repos to ${path.relative(rootDir, targetFile)}`)
+    }
+  }
+}
+
+async function runSingleDay(opts) {
   const [year, month] = opts.date.split('-')
   const targetDir = path.join(reposRootDir, year, month)
   const targetFile = path.join(targetDir, `${opts.date}.md`)
@@ -542,108 +933,35 @@ async function main() {
   }
 
   const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ''
-  const historicalRepos = collectHistoricalRepos(opts.force ? targetFile : null)
+  const excludePaths = opts.force ? new Set([path.resolve(targetFile)]) : new Set()
+  const historicalRepos = collectHistoricalRepos(excludePaths)
   console.log(`[info] Target date (UTC+8): ${opts.date}, historical repos excluded: ${historicalRepos.size}`)
 
-  const pushed30d = shiftDate(opts.date, -30)
-  const pushed90d = shiftDate(opts.date, -90)
+  const candidateMap = await fetchCandidatePool({
+    refDate: opts.date,
+    historicalRepos,
+    token,
+    isBatch: false
+  })
 
-  const queries = [
-    {
-      label: 'Agent 框架与生态',
-      q: `topic:ai-agent pushed:>=${pushed30d} stars:>=120 archived:false fork:false`,
-      sort: 'updated'
-    },
-    {
-      label: 'MCP 与协议生态',
-      q: `topic:mcp pushed:>=${pushed30d} stars:>=80 archived:false fork:false`,
-      sort: 'stars'
-    },
-    {
-      label: '编码与开发代理',
-      q: `"coding agent" OR "code agent" in:name,description,topics pushed:>=${pushed30d} stars:>=80 archived:false fork:false`,
-      sort: 'stars'
-    },
-    {
-      label: '工作流与多 Agent 编排',
-      q: `"agent workflow" OR "multi-agent" in:name,description,topics pushed:>=${pushed30d} stars:>=100 archived:false fork:false`,
-      sort: 'stars'
-    },
-    {
-      label: '记忆、沙箱、评测与浏览器代理',
-      q: `"agent memory" OR "browser use" OR "agent sandbox" OR "agent eval" in:name,description,topics pushed:>=${pushed30d} stars:>=60 archived:false fork:false`,
-      sort: 'stars'
-    }
-  ]
-
-  const candidateMap = new Map()
-
-  for (const entry of queries) {
-    console.log(`[fetch] Searching: ${entry.label}`)
-    const items = await fetchGitHubSearch(entry.q, {
-      sort: entry.sort,
-      perPage: 30,
-      token
-    })
-    for (const repo of items) {
-      const key = repo.full_name?.toLowerCase()
-      if (!key || candidateMap.has(key) || historicalRepos.has(key)) continue
-      if (!isEligibleAgentRepo(repo)) continue
-
-      const category = classifyRepo(repo)
-      const score = scoreRepo(repo, opts.date)
-      candidateMap.set(key, {
-        fullName: repo.full_name,
-        fullNameLower: key,
-        ownerLower: (repo.owner?.login || repo.full_name.split('/')[0]).toLowerCase(),
-        name: repo.name,
-        htmlUrl: repo.html_url,
-        cleanDescription: cleanText(repo.description),
-        stars: Number(repo.stargazers_count || 0),
-        language: repo.language || '',
-        license: repo.license?.spdx_id || '',
-        topics: Array.isArray(repo.topics) ? repo.topics : [],
-        pushedAt: repo.pushed_at || repo.updated_at || '',
-        createdAt: repo.created_at || '',
-        category,
-        score
-      })
-    }
-    // Gentle pause between search requests to respect secondary rate limits
-    await sleep(400)
-  }
-
-  // Fallback wider window if historical deduplication reduced pool below target count
   if (candidateMap.size < opts.count) {
+    const pushed90d = shiftDate(opts.date, -90)
     console.log(`[fetch] Candidate pool (${candidateMap.size}) below target (${opts.count}), running fallback query...`)
     const fallbackItems = await fetchGitHubSearch(
-      `topic:llm-agent OR topic:autonomous-agents pushed:>=${pushed90d} stars:>=50 archived:false fork:false`,
+      `"llm-agent" OR "autonomous-agents" in:name,description,topics pushed:>=${pushed90d} stars:>=50 archived:false fork:false`,
       { sort: 'updated', perPage: 50, token }
     )
     for (const repo of fallbackItems) {
       const key = repo.full_name?.toLowerCase()
       if (!key || candidateMap.has(key) || historicalRepos.has(key)) continue
       if (!isEligibleAgentRepo(repo)) continue
-      candidateMap.set(key, {
-        fullName: repo.full_name,
-        fullNameLower: key,
-        ownerLower: (repo.owner?.login || repo.full_name.split('/')[0]).toLowerCase(),
-        name: repo.name,
-        htmlUrl: repo.html_url,
-        cleanDescription: cleanText(repo.description),
-        stars: Number(repo.stargazers_count || 0),
-        language: repo.language || '',
-        license: repo.license?.spdx_id || '',
-        topics: Array.isArray(repo.topics) ? repo.topics : [],
-        pushedAt: repo.pushed_at || repo.updated_at || '',
-        createdAt: repo.created_at || '',
-        category: classifyRepo(repo),
-        score: scoreRepo(repo, opts.date)
-      })
+      candidateMap.set(key, normalizeCandidate(repo, opts.date))
     }
   }
 
-  const candidates = Array.from(candidateMap.values())
+  const candidates = Array.from(candidateMap.values()).filter(
+    (item) => item.createdDateUtc8 <= opts.date
+  )
   console.log(`[info] Eligible deduplicated candidates: ${candidates.length}`)
 
   if (candidates.length === 0) {
@@ -669,6 +987,15 @@ async function main() {
   fs.mkdirSync(targetDir, { recursive: true })
   fs.writeFileSync(targetFile, markdown, 'utf-8')
   console.log(`[done] Wrote ${selected.length} Agent repos to ${path.relative(rootDir, targetFile)}`)
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2))
+  if (opts.from && opts.to) {
+    await runRangeBackfill(opts)
+  } else {
+    await runSingleDay(opts)
+  }
 }
 
 main().catch((err) => {
