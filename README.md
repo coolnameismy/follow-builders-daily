@@ -69,7 +69,30 @@
 
 与资讯日报（Info）并列的 Agent 开源项目每日精选模块。路径：`repos/YYYY/MM/YYYY-MM-DD.md`（UTC+8）。
 
-- 自动采集：`.github/workflows/collect-agent-repos.yml` 每日定时（UTC+8 09:00）并支持手动 `workflow_dispatch` 触发，调用 `scripts/collect-agent-repos.mjs` 从 GitHub Search API 筛选近期活跃的 Agent 生态开源项目并自动历史去重。
+- 自动采集：`.github/workflows/collect-agent-repos.yml` 每日定时（UTC+8 09:00）并支持手动 `workflow_dispatch` 触发，调用 `scripts/collect-agent-repos.mjs` 从 GitHub Search API 筛选近期活跃的 Agent 生态开源项目并自动历史去重（亦支持 `--from YYYY-MM-DD --to YYYY-MM-DD` 按日期区间回填）。
 - 仅需 GitHub Actions 默认 `GITHUB_TOKEN` 即可运行（无需额外配置 Secrets）；若配置 `OPENAI_API_KEY`，可自动启用中文摘要增强并在异常时平滑降级。
-- 每日推荐归档示例：[2026-12-20](repos/2026/12/2026-12-20.md)
+
+### 2026 年 12 月（Repo）
+
+- [2026-12-21](repos/2026/12/2026-12-21.md)：nanobot · OmniRoute · claude-mem 等 6 个项目
+- [2026-12-20](repos/2026/12/2026-12-20.md)：paperclip · ECC · graphify 等 6 个项目
+- [2026-12-19](repos/2026/12/2026-12-19.md)：moli · magpie · elephant-goldfish-model 等 6 个项目
+- [2026-12-18](repos/2026/12/2026-12-18.md)：Vibe-Trading · Understand-Anything · impeccable 等 6 个项目
+- [2026-12-17](repos/2026/12/2026-12-17.md)：ruflo · humanizer · ai-website-cloner-template 等 6 个项目
+- [2026-12-16](repos/2026/12/2026-12-16.md)：ragflow · t3code · video-shotcraft 等 6 个项目
+- [2026-12-15](repos/2026/12/2026-12-15.md)：Octop · marketingskills · code-review-graph 等 6 个项目
+- [2026-12-14](repos/2026/12/2026-12-14.md)：hermes-desktop · hyperframes · opencode 等 6 个项目
+- [2026-12-13](repos/2026/12/2026-12-13.md)：inkos · diagram-design · 9router 等 6 个项目
+- [2026-12-12](repos/2026/12/2026-12-12.md)：hive · obsidian-skills · OfficeCLI 等 6 个项目
+- [2026-12-11](repos/2026/12/2026-12-11.md)：agentscope · security-audit-skill · openinterpreter 等 6 个项目
+- [2026-12-10](repos/2026/12/2026-12-10.md)：nasiko · archify · claude-seo 等 6 个项目
+- [2026-12-09](repos/2026/12/2026-12-09.md)：CowAgent · gstack · cc-switch 等 6 个项目
+- [2026-12-08](repos/2026/12/2026-12-08.md)：omnigent · taste-skill · ai-job-search 等 6 个项目
+- [2026-12-07](repos/2026/12/2026-12-07.md)：hermes-workspace · i-have-adhd · last30days-skill 等 6 个项目
+- [2026-12-06](repos/2026/12/2026-12-06.md)：mattpocock-skills-zh-CN · agent-skills · hermes-agent 等 6 个项目
+- [2026-12-05](repos/2026/12/2026-12-05.md)：voltagent · Agent-Reach · huashu-design 等 6 个项目
+- [2026-12-04](repos/2026/12/2026-12-04.md)：distilly · caveman · JeecgBoot 等 6 个项目
+- [2026-12-03](repos/2026/12/2026-12-03.md)：artex-global · herdr · Anthropic-Cybersecurity-Skills 等 6 个项目
+- [2026-12-02](repos/2026/12/2026-12-02.md)：CopilotKit · orca · career-ops 等 6 个项目
+- [2026-12-01](repos/2026/12/2026-12-01.md)：parlant · ponytail · lemo-opuscar 等 6 个项目
 
